@@ -54,7 +54,8 @@ class KazeConnectionManagerIntegrationTest {
     }
 
     private class FakeDiscoverySource : MacDiscoverySource {
-        override val discovered: StateFlow<List<DiscoveredMac>> = MutableStateFlow(emptyList())
+        val mutableDiscovered = MutableStateFlow<List<DiscoveredMac>>(emptyList())
+        override val discovered: StateFlow<List<DiscoveredMac>> = mutableDiscovered
         val isRunning = AtomicBoolean(false)
         @Volatile var startCount = 0
         @Volatile var stopCount = 0
@@ -67,6 +68,7 @@ class KazeConnectionManagerIntegrationTest {
         override fun stop() {
             stopCount++
             isRunning.set(false)
+            mutableDiscovered.value = emptyList()
         }
     }
 
@@ -357,5 +359,73 @@ class KazeConnectionManagerIntegrationTest {
             mitmServer.close()
             cacheDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `NSD resolving updated endpoint switches immediately and foreground auto-retry recovers when Mac starts`() {
+        val cacheDir = newTempCacheDir()
+        val clientIdentity = KazeIdentity.createEphemeralForTest()
+        val serverIdentity = KazeIdentity.createEphemeralForTest()
+
+        // Reserve a closed ephemeral port to simulate stale Mac port / offline Mac
+        val deadPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+        LoopbackKazeServer(
+            identity = serverIdentity,
+            pairingToken = null,
+            trustedClientFingerprints = mutableSetOf(clientIdentity.fingerprintHex)
+        ).use { liveServer ->
+            val store = FakeMacTrustRepository(
+                initial = PairedMac(
+                    deviceName = "Studio MacBook",
+                    host = "127.0.0.1",
+                    port = deadPort, // Stale port!
+                    fingerprintHex = serverIdentity.fingerprintHex
+                )
+            )
+            val nsd = FakeDiscoverySource()
+            val manager = KazeConnectionManager(
+                appContext = null,
+                store = store,
+                nsd = nsd,
+                cacheRootDir = cacheDir,
+                identityLoader = { clientIdentity },
+                clockMs = System::currentTimeMillis,
+                deviceName = "Test Pixel"
+            )
+            try {
+                // App enters foreground -> first attempt hits deadPort and falls back to DISCOVERING + schedules retry
+                manager.acquireForegroundSession()
+                awaitCondition { nsd.isRunning.get() }
+                Thread.sleep(150)
+
+                // NSD resolves the live Mac at its new port -> manager must switch immediately and connect!
+                nsd.mutableDiscovered.value = listOf(
+                    DiscoveredMac(
+                        serviceName = "Studio MacBook",
+                        host = "127.0.0.1",
+                        port = liveServer.port,
+                        fingerprintPrefix = serverIdentity.fingerprintHex.take(16)
+                    )
+                )
+
+                assertTrue(liveServer.clientConnectedLatch.await(5, TimeUnit.SECONDS))
+                awaitCondition { manager.uiState.value.status == ConnectionStatus.CONNECTED }
+                assertEquals(liveServer.port, store.loadPairedMac()?.port)
+            } finally {
+                manager.shutdownForTest()
+                cacheDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun `selectBestHostAddress prefers IPv4 over IPv6 link-local addresses`() {
+        val linkLocalV6 = InetAddress.getByName("fe80::1234:5678:9abc:def0")
+        val lanV4 = InetAddress.getByName("192.168.68.82")
+        val loopback = InetAddress.getByName("127.0.0.1")
+
+        val chosen = KazeNsdDiscovery.selectBestHostAddress(listOf(loopback, linkLocalV6, lanV4))
+        assertEquals("192.168.68.82", chosen)
     }
 }
