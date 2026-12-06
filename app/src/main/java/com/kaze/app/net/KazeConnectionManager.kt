@@ -2,6 +2,10 @@ package com.kaze.app.net
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -194,7 +198,10 @@ class KazeConnectionManager internal constructor(
     @Volatile private var lastPongReceivedAtMs: Long = 0L
 
     private var connectionJob: Job? = null
+    private var reconnectJob: Job? = null
     private var pingJob: Job? = null
+    private var consecutiveFailures: Int = 0
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     private val incomingFiles = mutableMapOf<String, IncomingFileBuffer>()
 
     init {
@@ -219,7 +226,9 @@ class KazeConnectionManager internal constructor(
                     discovered.fingerprintPrefix != null &&
                         paired.fingerprintHex.startsWith(discovered.fingerprintPrefix, ignoreCase = true)
                 }
+                var endpointChanged = false
                 if (matched != null && (matched.host != paired.host || matched.port != paired.port)) {
+                    endpointChanged = true
                     val updated = paired.copy(host = matched.host, port = matched.port)
                     store.savePairedMac(updated)
                     _uiState.update { it.copy(pairedMac = updated) }
@@ -227,8 +236,17 @@ class KazeConnectionManager internal constructor(
                 val shouldConnect = synchronized(lifecycleLock) {
                     foregroundRefCount > 0 || _uiState.value.backgroundListenEnabled
                 }
-                if (shouldConnect && _uiState.value.status == ConnectionStatus.DISCOVERING && activeCipher == null) {
-                    connectToPairedMac()
+                if (shouldConnect && activeCipher == null) {
+                    if (endpointChanged) {
+                        // Mac IP/port changed while we may be hanging on a stale IP — switch immediately!
+                        consecutiveFailures = 0
+                        reconnectJob?.cancel()
+                        connectToPairedMac(forceRestart = true)
+                    } else if (matched != null && connectionJob?.isActive != true) {
+                        consecutiveFailures = 0
+                        reconnectJob?.cancel()
+                        connectToPairedMac(forceRestart = false)
+                    }
                 }
             }
         }
@@ -239,6 +257,7 @@ class KazeConnectionManager internal constructor(
             idleShutdownJob?.cancel()
             idleShutdownJob = null
         }
+        registerWifiCallback()
         val needNsd = synchronized(lifecycleLock) {
             pairingScreenVisible || activeCipher == null
         }
@@ -248,6 +267,16 @@ class KazeConnectionManager internal constructor(
         if (_uiState.value.pairedMac != null && activeCipher == null) {
             connectToPairedMac()
         }
+    }
+
+    /** User-triggered or Wi-Fi-recovery immediate reconnect: refreshes mDNS and retries immediately. */
+    fun reconnectNow() {
+        consecutiveFailures = 0
+        reconnectJob?.cancel()
+        reconnectJob = null
+        if (activeCipher != null) return
+        nsd.restart()
+        connectToPairedMac(forceRestart = true)
     }
 
     /** Enables/disables mDNS browsing explicitly while PairingScreen is open. */
@@ -296,6 +325,10 @@ class KazeConnectionManager internal constructor(
                 foregroundRefCount == 0 && !_uiState.value.backgroundListenEnabled
             }
             if (stillIdle && _uiState.value.transferProgress == null && incomingFiles.isEmpty()) {
+                unregisterWifiCallback()
+                reconnectJob?.cancel()
+                reconnectJob = null
+                consecutiveFailures = 0
                 nsd.stop()
                 connectionJob?.cancel()
                 disconnectSocket(expectedSocket = null)
@@ -326,6 +359,9 @@ class KazeConnectionManager internal constructor(
     }
 
     internal fun shutdownForTest() {
+        unregisterWifiCallback()
+        reconnectJob?.cancel()
+        reconnectJob = null
         nsd.stop()
         connectionJob?.cancel()
         disconnectSocket(expectedSocket = null)
@@ -373,10 +409,11 @@ class KazeConnectionManager internal constructor(
         )
     }
 
-    fun connectToPairedMac() {
+    fun connectToPairedMac(forceRestart: Boolean = false) {
         val paired = _uiState.value.pairedMac ?: return
-        // Prevent cancelling an already in-flight handshake or active session
-        if (connectionJob?.isActive == true) return
+        // Prevent cancelling an already in-flight handshake or active session unless caller requested switch/retry
+        if (!forceRestart && connectionJob?.isActive == true) return
+        if (activeCipher != null) return
         connectInternal(
             host = paired.host,
             port = paired.port,
@@ -389,6 +426,9 @@ class KazeConnectionManager internal constructor(
     fun unpairMac() {
         scope.launch {
             runCatching { sendEnvelope(KazeEnvelope(type = "unpair")) }
+            reconnectJob?.cancel()
+            reconnectJob = null
+            consecutiveFailures = 0
             connectionJob?.cancel()
             disconnectSocket(expectedSocket = null)
             store.clearPairedMac()
@@ -613,6 +653,9 @@ class KazeConnectionManager internal constructor(
 
                 // Authenticated! Relax socket read timeout to detect zombie half-open LAN links cleanly
                 socket.soTimeout = 95_000
+                consecutiveFailures = 0
+                reconnectJob?.cancel()
+                reconnectJob = null
                 activeSocket = socket
                 activeOut = output
                 activeCipher = outcome.cipher
@@ -667,18 +710,94 @@ class KazeConnectionManager internal constructor(
                             transferProgress = null
                         )
                     }
-                    // Restart NSD only if we are still actively foregrounded or Background Listen is enabled
+                    // Restart NSD and schedule foreground backoff retry if still active
                     val stillActive = synchronized(lifecycleLock) {
                         foregroundRefCount > 0 || _uiState.value.backgroundListenEnabled || pairingScreenVisible
                     }
                     if (hasPaired && stillActive) {
                         nsd.start()
+                        if (pairingSecret == null) {
+                            scheduleReconnectRetry()
+                        }
                     }
                 }
                 if (pairingSecret != null) {
                     postBanner("Pairing failed: ${e.message}", isError = true)
                 }
             }
+        }
+    }
+
+    private fun scheduleReconnectRetry() {
+        reconnectJob?.cancel()
+        val attempt = consecutiveFailures
+        consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(5)
+        val delayMs = when (attempt) {
+            0 -> 1_500L
+            1 -> 3_000L
+            2 -> 5_000L
+            3 -> 8_000L
+            else -> 10_000L
+        }
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            val stillActive = synchronized(lifecycleLock) {
+                foregroundRefCount > 0 || _uiState.value.backgroundListenEnabled
+            }
+            if (!stillActive || activeCipher != null || _uiState.value.pairedMac == null) return@launch
+            if (attempt >= 1 && attempt % 2 == 1) {
+                // Re-query mDNS periodically in case the Mac woke up or changed LAN IP
+                nsd.restart()
+            } else {
+                nsd.start()
+            }
+            if (connectionJob?.isActive != true) {
+                connectToPairedMac(forceRestart = false)
+            }
+        }
+    }
+
+    private fun registerWifiCallback() {
+        val ctx = appContext ?: return
+        synchronized(lifecycleLock) {
+            if (wifiCallback != null) return
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val shouldRetry = synchronized(lifecycleLock) {
+                        (foregroundRefCount > 0 || _uiState.value.backgroundListenEnabled) &&
+                            activeCipher == null &&
+                            _uiState.value.pairedMac != null
+                    }
+                    if (shouldRetry) {
+                        consecutiveFailures = 0
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        nsd.restart()
+                        connectToPairedMac(forceRestart = true)
+                    }
+                }
+            }
+            runCatching {
+                val request = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                cm.registerNetworkCallback(request, cb)
+                wifiCallback = cb
+            }
+        }
+    }
+
+    private fun unregisterWifiCallback() {
+        val ctx = appContext ?: return
+        val cb = synchronized(lifecycleLock) {
+            val current = wifiCallback
+            wifiCallback = null
+            current
+        } ?: return
+        runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
         }
     }
 

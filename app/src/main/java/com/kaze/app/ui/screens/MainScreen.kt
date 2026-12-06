@@ -305,7 +305,8 @@ fun MainScreen(
                         showJapanese = jp,
                         onEditText = onEditClipboardText,
                         onRefresh = onRefreshClipboard,
-                        onPush = onPushPreviewText
+                        onPush = onPushPreviewText,
+                        onReconnect = onReconnect
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -506,7 +507,8 @@ private fun ClipboardPreviewCard(
     showJapanese: Boolean,
     onEditText: (String) -> Unit,
     onRefresh: () -> Unit,
-    onPush: (String) -> Unit
+    onPush: (String) -> Unit,
+    onReconnect: () -> Unit
 ) {
     val editableText = when (preview) {
         is ClipboardPreviewState.Text -> preview.content
@@ -651,7 +653,14 @@ private fun ClipboardPreviewCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (isConnected) SuzuriColors.Persimmon else SuzuriColors.SurfaceAlt)
-                        .clickable(enabled = isConnected) { onPush(trimmed) }
+                        .border(
+                            width = if (isConnected) 0.dp else 1.dp,
+                            color = if (isConnected) SuzuriColors.Persimmon else SuzuriColors.HairlineStrong,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable {
+                            if (isConnected) onPush(trimmed) else onReconnect()
+                        }
                         .padding(horizontal = 14.dp, vertical = 11.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
@@ -664,16 +673,16 @@ private fun ClipboardPreviewCard(
                         },
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (isConnected) SuzuriColors.Base else SuzuriColors.Faint,
+                        color = if (isConnected) SuzuriColors.Base else SuzuriColors.Ivory,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+                        imageVector = if (isConnected) Icons.AutoMirrored.Outlined.ArrowForward else Icons.Outlined.Refresh,
                         contentDescription = null,
-                        tint = if (isConnected) SuzuriColors.Base else SuzuriColors.Faint,
+                        tint = if (isConnected) SuzuriColors.Base else SuzuriColors.Persimmon,
                         modifier = Modifier.size(16.dp)
                     )
                 }

@@ -123,7 +123,7 @@ class MainActivity : ComponentActivity() {
                             hasOverlayPerm = Settings.canDrawOverlays(this)
                             showSettings = true
                         },
-                        onReconnect = { manager.connectToPairedMac() },
+                        onReconnect = { manager.reconnectNow() },
                         onClearHistory = { manager.clearSessionHistory() },
                         onApproveQuarantine = { manager.approveQuarantinedFile(it) },
                         onDiscardQuarantine = { manager.discardQuarantinedFile(it) }
